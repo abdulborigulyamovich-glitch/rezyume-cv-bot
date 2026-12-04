@@ -10,7 +10,7 @@ from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml import OxmlElement, parse_xml
 from docx.oxml.ns import nsdecls, qn
 
-TOKEN = os.environ.get("8722009358:AAE-RnQnqtYanxRlWfVT4KaZ5LfiTmayf2I")
+TOKEN = os.environ.get("BOT_TOKEN")
 ADMIN_ID = 1525759125
 
 bot = telebot.TeleBot(TOKEN)
