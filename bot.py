@@ -1,6 +1,6 @@
 import telebot
 from telebot import types
-import json, os, re
+import json, os, re, time
 from threading import Thread
 from flask import Flask
 from PIL import Image, ImageDraw
@@ -80,6 +80,7 @@ def get_kb(step):
         kb.add("⬅️ Oxirgi ma'lumotni tuzatish")
     kb.add("🔄 Boshidan boshlash")
     return kb
+
 def make_circle_image(img_path, out_path):
     img = Image.open(img_path).convert("RGBA")
     size = min(img.size)
@@ -103,7 +104,6 @@ def set_margins(cell, t=150, b=150, l=150, r=150):
         n.set(qn('w:type'), 'dxa')
         tcMar.append(n)
     tcPr.append(tcMar)
-
 def build_modern_cv(uid, ans):
     doc = Document()
     for sec in doc.sections:
@@ -180,15 +180,106 @@ def build_modern_cv(uid, ans):
         os.remove(c_path)
     return fname
 
+# ================= ADMIN PANELI =================
+@bot.message_handler(commands=['admin'])
+def admin_panel(m):
+    if m.from_user.id != ADMIN_ID:
+        return
+    data = load_data()
+    total_users = len(data)
+    total_cvs = sum(u.get("cv_count", 0) for u in data.values())
+    
+    ikb = types.InlineKeyboardMarkup(row_width=1)
+    ikb.add(
+        types.InlineKeyboardButton("👥 Foydalanuvchilar ro'yxati (Kimlar kirgan)", callback_data="admin_users"),
+        types.InlineKeyboardButton("📢 Barchaga xabar yuborish (Rassilka)", callback_data="admin_broadcast")
+    )
+    bot.send_message(
+        m.chat.id,
+        f"🔐 <b>ADMIN PANELI</b>\n\n"
+        f"👤 Jami foydalanuvchilar: <b>{total_users} ta</b>\n"
+        f"📄 Jami yaratilgan CV lar: <b>{total_cvs} ta</b>",
+        parse_mode="HTML",
+        reply_markup=ikb
+    )
+
+@bot.callback_query_handler(func=lambda c: c.data == "admin_users")
+def show_users(c):
+    if c.from_user.id != ADMIN_ID:
+        return
+    data = load_data()
+    if not data:
+        return bot.answer_callback_query(c.id, "Hozircha foydalanuvchilar yo'q.")
+    
+    lines = ["📋 <b>Foydalanuvchilar ro'yxati:</b>\n"]
+    for idx, (uid, info) in enumerate(data.items(), 1):
+        name = info.get("tg_name", "Noma'lum")
+        uname = f"@{info['tg_username']}" if info.get("tg_username") else "username yo'q"
+        cv_cnt = info.get("cv_count", 0)
+        full_cv_name = info.get("answers", {}).get("fullname", "")
+        extra = f" | CV: {full_cv_name}" if full_cv_name else ""
+        lines.append(f"{idx}. <b>{name}</b> ({uname}) — <code>{uid}</code> | {cv_cnt} ta CV{extra}")
+    
+    text = "\n".join(lines)
+    for i in range(0, len(text), 4000):
+        bot.send_message(c.message.chat.id, text[i:i+4000], parse_mode="HTML")
+
+@bot.callback_query_handler(func=lambda c: c.data == "admin_broadcast")
+def ask_broadcast(c):
+    if c.from_user.id != ADMIN_ID:
+        return
+    data = load_data()
+    uid = str(c.from_user.id)
+    if uid not in data:
+        data[uid] = {"step": 0, "answers": {}}
+    data[uid]["admin_broadcasting"] = True
+    save_data(data)
+    bot.send_message(c.message.chat.id, "📢 Barcha foydalanuvchilarga yuboriladigan xabar matnini yozing (bekor qilish uchun /cancel bosing):")
+
+@bot.message_handler(commands=['cancel'])
+def cancel_admin(m):
+    uid = str(m.from_user.id)
+    data = load_data()
+    if uid in data and data[uid].get("admin_broadcasting"):
+        data[uid]["admin_broadcasting"] = False
+        save_data(data)
+        bot.send_message(m.chat.id, "❌ Xabar yuborish bekor qilindi.")
+# ================================================
+
 @bot.message_handler(commands=['start'])
 def start(m):
     uid = str(m.from_user.id)
     data = load_data()
-    if uid in data and 0 < data[uid].get("step", 0) < TOTAL_STEPS:
+    is_new = uid not in data
+
+    if is_new:
+        data[uid] = {
+            "step": 0,
+            "answers": {},
+            "waiting_feedback": False,
+            "tg_name": m.from_user.full_name,
+            "tg_username": m.from_user.username,
+            "cv_count": 0
+        }
+        # Yangi odam kirganda adminga darhol xabar berish
+        if m.from_user.id != ADMIN_ID:
+            uname = f"@{m.from_user.username}" if m.from_user.username else "yo'q"
+            try:
+                bot.send_message(ADMIN_ID, f"🆕 <b>Yangi foydalanuvchi botga kirdi!</b>\n👤 Ism: {m.from_user.full_name}\n🔗 Username: {uname}\n🆔 ID: <code>{uid}</code>", parse_mode="HTML")
+            except:
+                pass
+    else:
+        data[uid]["tg_name"] = m.from_user.full_name
+        data[uid]["tg_username"] = m.from_user.username
+
+    if 0 < data[uid].get("step", 0) < TOTAL_STEPS:
         s = data[uid]["step"]
+        save_data(data)
         bot.send_message(m.chat.id, f"👋 Qaytganingiz bilan! Kelgan joyimizdan davom etamiz:\n\n{QUESTIONS[s]}", parse_mode="HTML", reply_markup=get_kb(s))
     else:
-        data[uid] = {"step": 0, "answers": {}, "waiting_feedback": False}
+        data[uid]["step"] = 0
+        data[uid]["answers"] = {}
+        data[uid]["waiting_feedback"] = False
         save_data(data)
         bot.send_message(m.chat.id, QUESTIONS[0], parse_mode="HTML", reply_markup=get_kb(0))
 
@@ -196,7 +287,11 @@ def start(m):
 def restart(m):
     uid = str(m.from_user.id)
     data = load_data()
-    data[uid] = {"step": 0, "answers": {}, "waiting_feedback": False}
+    if uid not in data:
+        return start(m)
+    data[uid]["step"] = 0
+    data[uid]["answers"] = {}
+    data[uid]["waiting_feedback"] = False
     save_data(data)
     bot.send_message(m.chat.id, QUESTIONS[0], parse_mode="HTML", reply_markup=get_kb(0))
 
@@ -217,13 +312,27 @@ def handle(m):
     if uid not in data:
         return start(m)
 
+    # Admin rassilka (barchaga xabar yuborish)
+    if m.from_user.id == ADMIN_ID and data[uid].get("admin_broadcasting"):
+        data[uid]["admin_broadcasting"] = False
+        save_data(data)
+        sent = 0
+        for target_id in list(data.keys()):
+            try:
+                bot.copy_message(int(target_id), m.chat.id, m.message_id)
+                sent += 1
+                time.sleep(0.05)
+            except:
+                pass
+        return bot.send_message(m.chat.id, f"✅ Xabar <b>{sent} ta</b> foydalanuvchiga muvaffaqiyatli yuborildi!", parse_mode="HTML")
+
     if data[uid].get("waiting_feedback"):
         if m.content_type == 'text':
             u_info = f"👤 {m.from_user.full_name} (@{m.from_user.username or 'yoq'}, ID: {uid})"
             try:
                 bot.send_message(ADMIN_ID, f"📩 <b>Yangi taklif/kamchilik!</b>\n\n{u_info}\n\n💬 Xabar:\n{m.text}", parse_mode="HTML")
-            except Exception as e:
-                print("Admin xato:", e)
+            except:
+                pass
             data[uid]["waiting_feedback"] = False
             save_data(data)
             bot.send_message(m.chat.id, "✅ Fikringiz adminga yuborildi! Rahmat!\n\n⏳ <b>Iltimos biroz kuting, sizning CV yingiz tayyorlanmoqda...</b>", parse_mode="HTML")
@@ -290,13 +399,29 @@ def send_final_cv(chat_id, uid, data):
     fname = build_modern_cv(uid, ans)
     with open(fname, "rb") as f:
         bot.send_document(chat_id, f, caption="🎉 Sizning zamonaviy Rezyumengiz (CV) tayyor! Yangi CV yaratish uchun /start bosing.", reply_markup=types.ReplyKeyboardRemove())
+
+    if int(uid) != ADMIN_ID:
+        try:
+            bot.send_message(
+                ADMIN_ID,
+                f"📄 <b>Yangi CV yaratildi!</b>\n"
+                f"👤 F.I.Sh: <b>{ans.get('fullname')}</b>\n"
+                f"💼 Kasbi: {ans.get('profession')}\n"
+                f"📞 Tel: {ans.get('phone')}\n"
+                f"🆔 ID: <code>{uid}</code>",
+                parse_mode="HTML"
+            )
+        except:
+            pass
+
     for p_del in [fname, ans.get("photo", "")]:
         if p_del and os.path.exists(p_del):
             os.remove(p_del)
     data[uid]["step"] = 0
+    data[uid]["cv_count"] = data[uid].get("cv_count", 0) + 1
     data[uid]["waiting_feedback"] = False
     save_data(data)
-keep_alive()
-print("ZAMONAVIY REZYUME BOT 24/7 REJIMIDA ISHGA TUSHDI!")
-bot.infinity_polling()
 
+keep_alive()
+print("ZAMONAVIY REZYUME BOT + ADMIN PANEL ISHGA TUSHDI!")
+bot.infinity_polling()
